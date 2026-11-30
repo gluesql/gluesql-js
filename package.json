@@ -13,7 +13,8 @@
     "./gluesql.js": "./gluesql.js",
     "./gluesql.rollup.js": "./gluesql.rollup.js",
     "./package.json": "./package.json",
-    "./opfs/shared": "./gluesql.opfs.shared.js"
+    "./opfs/shared": "./gluesql.opfs.shared.js",
+    "./opfs/team": "./gluesql.opfs.team.js"
   },
   "scripts": {
     "build": "npm run build:web && npm run build:node",
@@ -61,6 +62,7 @@
     "gluesql.opfs.js",
     "gluesql.opfs.worker.js",
     "gluesql.opfs.shared.js",
+    "gluesql.opfs.team.js",
     "gluesql.rollup.js",
     "gluesql_js.*.node",
     "package.json",

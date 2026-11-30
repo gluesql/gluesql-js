@@ -1,4 +1,4 @@
-export function gluesql({ namespace, workerUrl } = {}) {
+export function connect({ namespace, workerUrl } = {}) {
   const url = new URL(workerUrl ?? './gluesql.opfs.worker.js', import.meta.url);
 
   if (namespace !== undefined) {
@@ -63,6 +63,18 @@ export function gluesql({ namespace, workerUrl } = {}) {
   };
 
   return {
+    send,
+    terminate() {
+      worker.terminate();
+      fail(new Error('worker terminated'));
+    },
+  };
+}
+
+export function gluesql({ namespace, workerUrl } = {}) {
+  const { send, terminate } = connect({ namespace, workerUrl });
+
+  return {
     query(sql) {
       return send({ sql });
     },
@@ -72,9 +84,6 @@ export function gluesql({ namespace, workerUrl } = {}) {
     restore(sql) {
       return send({ op: 'restore', sql });
     },
-    terminate() {
-      worker.terminate();
-      fail(new Error('worker terminated'));
-    },
+    terminate,
   };
 }
