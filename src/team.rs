@@ -4,8 +4,8 @@ mod state;
 use {
     crate::dump::{self, Error, Result},
     gluesql_core::{
-        plan::StatementPlan,
-        prelude::{Glue, Payload},
+        ast::Statement,
+        prelude::{Glue, Payload, parse, translate},
         store::{GStore, GStoreMut, Planner},
     },
     state::{BASE, WRITING},
@@ -30,12 +30,12 @@ pub fn execute<T: GStore + GStoreMut + Planner>(
 ) -> Result<Execution> {
     not_writing(glue)?;
 
-    let statements = glue.plan(sql)?;
+    let statements = parse_statements(sql)?;
 
     if !statements.iter().any(check::is_write) {
         return statements
-            .iter()
-            .map(|statement| Ok(glue.execute_stmt(statement)?))
+            .into_iter()
+            .map(|statement| Ok(glue.execute_stmt(statement.into())?))
             .collect::<Result<_>>()
             .map(Execution::Done);
     }
@@ -44,7 +44,7 @@ pub fn execute<T: GStore + GStoreMut + Planner>(
 
     glue.storage.begin(false)?;
 
-    match write(glue, &statements) {
+    match write(glue, statements) {
         Ok(Execution::Pending(write)) => Ok(Execution::Pending(write)),
         ended => {
             glue.storage.rollback()?;
@@ -56,24 +56,25 @@ pub fn execute<T: GStore + GStoreMut + Planner>(
 
 fn write<T: GStore + GStoreMut + Planner>(
     glue: &mut Glue<T>,
-    statements: &[StatementPlan],
+    statements: Vec<Statement>,
 ) -> Result<Execution> {
     let mut payloads = Vec::with_capacity(statements.len());
     let mut changed = false;
 
     for statement in statements {
-        let skipped = match statement {
-            StatementPlan::CreateTable {
+        let skipped = match &statement {
+            Statement::CreateTable {
                 if_not_exists: true,
                 name,
                 ..
             } => glue.storage.fetch_schema(name)?.is_some(),
             _ => false,
         };
+        let is_write = check::is_write(&statement);
 
-        let payload = glue.execute_stmt(statement)?;
+        let payload = glue.execute_stmt(statement.into())?;
 
-        changed |= check::is_write(statement)
+        changed |= is_write
             && !skipped
             && !matches!(
                 payload,
@@ -142,11 +143,12 @@ pub fn load<T: GStore + GStoreMut + Planner>(
 ) -> Result<()> {
     not_writing(glue)?;
 
-    let tables = check::dump_of(file)?;
+    let statements = parse_statements(check::dump_of(file)?)?;
+    check::snapshot(&statements)?;
 
     glue.storage.begin(false)?;
 
-    match replace(glue, tables, version) {
+    match replace(glue, statements, version) {
         Ok(()) => Ok(glue.storage.commit()?),
         Err(error) => {
             glue.storage.rollback()?;
@@ -158,7 +160,7 @@ pub fn load<T: GStore + GStoreMut + Planner>(
 
 fn replace<T: GStore + GStoreMut + Planner>(
     glue: &mut Glue<T>,
-    tables: &str,
+    statements: Vec<Statement>,
     version: &str,
 ) -> Result<()> {
     state::create(glue)?;
@@ -178,15 +180,18 @@ fn replace<T: GStore + GStoreMut + Planner>(
         glue.storage.delete_schema(&schema.table_name)?;
     }
 
-    // Planned only now: planning validates against the tables that exist.
-    let statements = glue.plan(tables)?;
-    check::snapshot(&statements)?;
-
-    for statement in &statements {
-        glue.execute_stmt(statement)?;
+    for statement in statements {
+        glue.execute_stmt(statement.into())?;
     }
 
     state::set(glue, BASE, version)
+}
+
+fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
+    Ok(parse(sql)?
+        .iter()
+        .map(translate)
+        .collect::<gluesql_core::error::Result<_>>()?)
 }
 
 pub fn base<T: GStore + GStoreMut + Planner>(glue: &mut Glue<T>) -> Result<Option<String>> {

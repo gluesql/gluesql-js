@@ -6,8 +6,8 @@ use {
         error::{Error, Result},
         prelude::{Glue, Payload},
         store::{
-            AlterTable, CustomFunction, CustomFunctionMut, Index, IndexMut, Metadata, Planner,
-            RowIter, Store, StoreMut, Transaction,
+            AlterTable, CustomFunction, CustomFunctionMut, Index, IndexMut, Metadata, NativeQuery,
+            Planner, RowIter, ScanColumns, Store, StoreMut, Transaction,
         },
     },
     gluesql_js::team::Execution,
@@ -99,8 +99,8 @@ impl Store for Stoppable {
         self.inner.fetch_data(table_name, key)
     }
 
-    fn scan_data<'a>(&'a self, table_name: &str) -> Result<RowIter<'a>> {
-        self.inner.scan_data(table_name)
+    fn scan_data<'a>(&'a self, table_name: &str, columns: ScanColumns<'_>) -> Result<RowIter<'a>> {
+        self.inner.scan_data(table_name, columns)
     }
 }
 
@@ -156,6 +156,7 @@ impl AlterTable for Stoppable {}
 impl Index for Stoppable {}
 impl IndexMut for Stoppable {}
 impl Metadata for Stoppable {}
+impl NativeQuery for Stoppable {}
 impl CustomFunction for Stoppable {}
 impl CustomFunctionMut for Stoppable {}
 impl Planner for Stoppable {}

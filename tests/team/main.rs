@@ -237,7 +237,7 @@ fn statements_a_team_database_cannot_take_are_rejected() {
             "__gluesql_team_task is an internal table",
         ),
         (
-            r#"CREATE TABLE "a""b" (id INTEGER);"#,
+            r#"CREATE TABLE "a""b" ("c""d" INTEGER);"#,
             "cannot be written as SQL that parses back",
         ),
         (

@@ -1,7 +1,7 @@
 use {
     super::state,
     crate::dump::{self, Error, Result},
-    gluesql_core::plan::{AlterTableOperationPlan, StatementPlan},
+    gluesql_core::ast::{AlterTableOperation, Statement},
 };
 
 const HEADER: &str = "-- gluesql team database, format ";
@@ -30,26 +30,26 @@ pub(crate) fn dump_of(file: &str) -> Result<&str> {
     }
 }
 
-pub(crate) fn is_write(statement: &StatementPlan) -> bool {
+pub(crate) fn is_write(statement: &Statement) -> bool {
     !matches!(
         statement,
-        StatementPlan::Query(_)
-            | StatementPlan::ShowColumns { .. }
-            | StatementPlan::ShowVariable(_)
-            | StatementPlan::ShowIndexes(_)
+        Statement::Query(_)
+            | Statement::ShowColumns { .. }
+            | Statement::ShowVariable(_)
+            | Statement::ShowIndexes(_)
     )
 }
 
-pub(crate) fn unit(statements: &[StatementPlan]) -> Result<()> {
+pub(crate) fn unit(statements: &[Statement]) -> Result<()> {
     for statement in statements {
         match statement {
-            StatementPlan::StartTransaction | StatementPlan::Commit | StatementPlan::Rollback => {
+            Statement::StartTransaction | Statement::Commit | Statement::Rollback => {
                 return Err(Error::new(
                     "team: BEGIN, COMMIT and ROLLBACK are not accepted; the statements of one \
                      call already run in one transaction",
                 ));
             }
-            StatementPlan::CreateFunction { .. } | StatementPlan::DropFunction { .. } => {
+            Statement::CreateFunction { .. } | Statement::DropFunction { .. } => {
                 return Err(Error::new(
                     "team: CREATE FUNCTION and DROP FUNCTION are not accepted; the remote file \
                      carries tables only",
@@ -64,7 +64,7 @@ pub(crate) fn unit(statements: &[StatementPlan]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn snapshot(statements: &[StatementPlan]) -> Result<()> {
+pub(crate) fn snapshot(statements: &[Statement]) -> Result<()> {
     if !dump::writes_only_to_created_tables(statements) {
         return Err(Error::new(
             "team: the remote file is not a dump; only CREATE TABLE, and INSERT or CREATE INDEX \
@@ -77,7 +77,7 @@ pub(crate) fn snapshot(statements: &[StatementPlan]) -> Result<()> {
     })
 }
 
-fn internal_table(statement: &StatementPlan, problem: &str) -> Result<()> {
+fn internal_table(statement: &Statement, problem: &str) -> Result<()> {
     match written_tables(statement)
         .into_iter()
         .find(|table_name| state::is_internal(table_name))
@@ -87,21 +87,21 @@ fn internal_table(statement: &StatementPlan, problem: &str) -> Result<()> {
     }
 }
 
-fn written_tables(statement: &StatementPlan) -> Vec<&str> {
+fn written_tables(statement: &Statement) -> Vec<&str> {
     match statement {
-        StatementPlan::Insert { table_name, .. }
-        | StatementPlan::Update { table_name, .. }
-        | StatementPlan::Delete { table_name, .. }
-        | StatementPlan::CreateIndex { table_name, .. }
-        | StatementPlan::DropIndex { table_name, .. } => vec![table_name],
-        StatementPlan::AlterTable {
+        Statement::Insert { table_name, .. }
+        | Statement::Update { table_name, .. }
+        | Statement::Delete { table_name, .. }
+        | Statement::CreateIndex { table_name, .. }
+        | Statement::DropIndex { table_name, .. } => vec![table_name],
+        Statement::AlterTable {
             name,
-            operation: AlterTableOperationPlan::RenameTable { table_name },
+            operation: AlterTableOperation::RenameTable { table_name },
         } => vec![name, table_name],
-        StatementPlan::CreateTable { name, .. } | StatementPlan::AlterTable { name, .. } => {
+        Statement::CreateTable { name, .. } | Statement::AlterTable { name, .. } => {
             vec![name]
         }
-        StatementPlan::DropTable { names, .. } => names.iter().map(String::as_str).collect(),
+        Statement::DropTable { names, .. } => names.iter().map(String::as_str).collect(),
         _ => Vec::new(),
     }
 }
