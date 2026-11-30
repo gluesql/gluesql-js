@@ -4,7 +4,7 @@
 // BroadcastChannel. The browser releases the lock when the leader dies, so
 // failover needs no heartbeat.
 
-import { gluesql as singleContext } from './gluesql.opfs.js';
+import { attach, gluesql as singleContext } from './gluesql.opfs.js';
 
 const LEAD_ATTEMPTS = 8;
 const LEAD_RETRY_BASE_MS = 100;
@@ -48,7 +48,15 @@ const acquireWorker = async (workerUrl) => {
   throw new Error(lastError);
 };
 
-export function gluesql({ namespace, workerUrl } = {}) {
+export function share({ scope: prefix, namespace, workerUrl, types, serve }) {
+  if (
+    typeof BroadcastChannel === 'undefined' ||
+    typeof navigator === 'undefined' ||
+    navigator.locks === undefined
+  ) {
+    return null;
+  }
+
   const dbWorkerUrl = new URL(
     workerUrl ?? './gluesql.opfs.worker.js',
     import.meta.url,
@@ -58,16 +66,8 @@ export function gluesql({ namespace, workerUrl } = {}) {
     dbWorkerUrl.searchParams.set('namespace', namespace);
   }
 
-  if (
-    typeof BroadcastChannel === 'undefined' ||
-    typeof navigator === 'undefined' ||
-    navigator.locks === undefined
-  ) {
-    return singleContext({ namespace, workerUrl });
-  }
-
   // Lock and channel are origin-scoped, same as OPFS — one per namespace.
-  const scope = `gluesql-opfs:${namespace ?? ''}`;
+  const scope = `${prefix}:${namespace ?? ''}`;
   const channel = new BroadcastChannel(scope);
   const tabId = crypto.randomUUID();
 
@@ -77,7 +77,7 @@ export function gluesql({ namespace, workerUrl } = {}) {
   let closed = false;
 
   // ---- leader state, set only while this instance holds the lock ----
-  let dbWorker = null;
+  let leading = null; // { handle, close }
   let epoch = null;
   let releaseLock = null;
   const handled = new Set(); // clients may resend after `leader-ready`
@@ -138,7 +138,12 @@ export function gluesql({ namespace, workerUrl } = {}) {
           if (data.error === undefined) {
             request.resolve(data.result);
           } else {
-            request.reject(new Error(data.error));
+            request.reject(
+              Object.assign(
+                new Error(data.error),
+                data.code === undefined ? {} : { code: data.code },
+              ),
+            );
           }
         }
         break;
@@ -162,45 +167,42 @@ export function gluesql({ namespace, workerUrl } = {}) {
   };
 
   const onLeaderMessage = (data) => {
-    switch (data.type) {
-      case 'query':
-      case 'dump':
-      case 'restore': {
-        if (!handled.has(data.id)) {
-          handled.add(data.id);
-          publish({ type: 'accepted', id: data.id, epoch });
-          // the worker runs any `op` other than dump and restore as a query
-          dbWorker.postMessage({
-            id: data.id,
-            op: data.type,
-            sql: data.sql,
-            options: data.options,
-          });
-        }
-        break;
-      }
-      case 'who-leads': {
-        publish({ type: 'leader-ready', epoch });
-        break;
-      }
-      default:
-        break;
+    if (data.type === 'who-leads') {
+      publish({ type: 'leader-ready', epoch });
+
+      return;
     }
+
+    if (!types.includes(data.type) || handled.has(data.id)) {
+      return;
+    }
+
+    handled.add(data.id);
+    publish({ type: 'accepted', id: data.id, epoch });
+
+    const term = epoch;
+
+    leading
+      .handle(data)
+      .then(
+        (result) => ({ result }),
+        (error) => ({ error: error?.message ?? String(error), code: error?.code }),
+      )
+      .then((answer) => {
+        // An answer of a term that ended is not this leader's to give.
+        if (epoch === term) {
+          publish({ type: 'answer', id: data.id, ...answer });
+        }
+      });
   };
 
+  const clientBound = ['accepted', 'answer', 'leader-ready'];
+
   channel.onmessage = ({ data }) => {
-    switch (data.type) {
-      case 'query':
-      case 'dump':
-      case 'restore':
-      case 'who-leads': {
-        if (epoch !== null) {
-          onLeaderMessage(data);
-        }
-        break;
-      }
-      default:
-        onClientMessage(data);
+    if (clientBound.includes(data.type)) {
+      onClientMessage(data);
+    } else if (epoch !== null) {
+      onLeaderMessage(data);
     }
   };
 
@@ -208,9 +210,9 @@ export function gluesql({ namespace, workerUrl } = {}) {
     epoch = null;
     handled.clear();
 
-    if (dbWorker !== null) {
-      dbWorker.terminate();
-      dbWorker = null;
+    if (leading !== null) {
+      leading.close();
+      leading = null;
     }
 
     if (releaseLock !== null) {
@@ -247,16 +249,17 @@ export function gluesql({ namespace, workerUrl } = {}) {
       return;
     }
 
-    dbWorker = worker;
-    epoch = crypto.randomUUID();
-    dbWorker.onmessage = ({ data }) =>
-      publish({
-        type: 'answer',
-        id: data.id,
-        error: data.error,
-        result: data.result,
-      });
-    dbWorker.onerror = () => stopLeading(); // abdicate; the loop re-elects
+    const { send: toWorker, terminate: close } = attach(worker);
+    const term = crypto.randomUUID();
+
+    leading = { handle: serve(toWorker), close };
+    epoch = term;
+    // abdicate; the loop re-elects
+    worker.addEventListener('error', () => {
+      if (epoch === term) {
+        stopLeading();
+      }
+    });
 
     publish({ type: 'leader-ready', epoch });
 
@@ -324,6 +327,33 @@ export function gluesql({ namespace, workerUrl } = {}) {
   };
 
   return {
+    send,
+    terminate() {
+      shutdown('connection terminated');
+    },
+  };
+}
+
+export function gluesql({ namespace, workerUrl } = {}) {
+  const shared = share({
+    scope: 'gluesql-opfs',
+    namespace,
+    workerUrl,
+    types: ['query', 'dump', 'restore'],
+    // the worker runs any `op` other than dump and restore as a query
+    serve:
+      (toWorker) =>
+      ({ type, sql, options }) =>
+        toWorker({ op: type, sql, options }),
+  });
+
+  if (shared === null) {
+    return singleContext({ namespace, workerUrl });
+  }
+
+  const { send, terminate } = shared;
+
+  return {
     query(sql) {
       return send({ type: 'query', sql });
     },
@@ -333,8 +363,6 @@ export function gluesql({ namespace, workerUrl } = {}) {
     restore(sql) {
       return send({ type: 'restore', sql });
     },
-    terminate() {
-      shutdown('connection terminated');
-    },
+    terminate,
   };
 }
