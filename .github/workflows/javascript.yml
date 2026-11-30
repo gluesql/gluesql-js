@@ -46,6 +46,16 @@ jobs:
       - name: Run OPFS binding clippy
         run: cargo clippy -p gluesql-js --features opfs --target wasm32-unknown-unknown --locked --all-targets
 
+  team_tests:
+    name: Team tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      # `redb` without `nodejs`: a test executable cannot resolve Node-API symbols.
+      - name: Test team
+        run: cargo test -p gluesql-js --no-default-features --features redb --locked --test team
+
   js_build:
     name: Web build
     runs-on: ubuntu-latest

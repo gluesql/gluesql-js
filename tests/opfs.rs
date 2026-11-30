@@ -340,3 +340,81 @@ async fn restore_leaves_an_open_transaction_alone() {
     let expected = json!([{ "type": "SELECT", "rows": [] }]);
     assert_eq!(run(&mut glue, "SELECT * FROM Keep").await, expected);
 }
+
+async fn team_execute(glue: &mut Glue, sql: &str) -> Json {
+    JsFuture::from(glue.team_execute(sql))
+        .await
+        .unwrap()
+        .into_serde()
+        .unwrap()
+}
+
+async fn team_base(glue: &mut Glue) -> Option<String> {
+    JsFuture::from(glue.team_base()).await.unwrap().as_string()
+}
+
+#[wasm_bindgen_test]
+async fn team_write_waits_for_its_upload() {
+    let mut glue = open("test-team-write").await;
+
+    let task = r#"CREATE TABLE "Task" ("id" INT NOT NULL PRIMARY KEY);"#;
+    let file = |rows: &str| format!("-- gluesql team database, format 1\n{task}\n{rows}");
+    let ids = |rows: Json| json!({ "result": [{ "type": "SELECT", "rows": rows }] });
+
+    assert_eq!(
+        team_execute(
+            &mut glue,
+            "CREATE TABLE Task (id INTEGER PRIMARY KEY); INSERT INTO Task VALUES (1);"
+        )
+        .await,
+        json!({
+            "result": [{ "type": "CREATE TABLE" }, { "type": "INSERT", "affected": 1 }],
+            "write": {
+                "file": file("INSERT INTO \"Task\" (\"id\") VALUES (1);\n"),
+                "base": null,
+            },
+        })
+    );
+
+    let error = JsFuture::from(glue.team_execute("SELECT id FROM Task"))
+        .await
+        .unwrap_err()
+        .as_string()
+        .unwrap();
+    assert!(
+        error.contains("a write is waiting for its upload"),
+        "{error}"
+    );
+
+    JsFuture::from(glue.team_commit("v1")).await.unwrap();
+    assert_eq!(team_base(&mut glue).await.as_deref(), Some("v1"));
+
+    let pending = team_execute(&mut glue, "INSERT INTO Task VALUES (2);").await;
+    assert_eq!(pending["write"]["base"], json!("v1"));
+
+    JsFuture::from(glue.team_abort()).await.unwrap();
+    assert_eq!(
+        team_execute(&mut glue, "SELECT id FROM Task").await,
+        ids(json!([{ "id": 1 }]))
+    );
+    assert_eq!(team_base(&mut glue).await.as_deref(), Some("v1"));
+
+    let latest = file("INSERT INTO \"Task\" (\"id\") VALUES (7), (8);\n");
+    JsFuture::from(glue.team_load(&latest, "v2")).await.unwrap();
+    assert_eq!(
+        team_execute(&mut glue, "SELECT id FROM Task ORDER BY id").await,
+        ids(json!([{ "id": 7 }, { "id": 8 }]))
+    );
+    assert_eq!(team_base(&mut glue).await.as_deref(), Some("v2"));
+
+    let error = JsFuture::from(glue.team_load("CREATE TABLE Task (id INTEGER);", "v3"))
+        .await
+        .unwrap_err()
+        .as_string()
+        .unwrap();
+    assert!(
+        error.contains("the remote file is not a team database"),
+        "{error}"
+    );
+    assert_eq!(team_base(&mut glue).await.as_deref(), Some("v2"));
+}

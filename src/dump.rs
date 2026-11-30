@@ -19,6 +19,12 @@ const ROWS_PER_INSERT: usize = 100;
 #[derive(Debug)]
 pub struct Error(String);
 
+impl Error {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -31,17 +37,25 @@ impl From<CoreError> for Error {
     }
 }
 
-type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = std::result::Result<T, Error>;
 
 /// Returns the rows of every table as batched `INSERT` statements, each table
 /// preceded by its `CREATE TABLE` when `with_schema` is set. Foreign key
 /// targets come ahead of the tables that reference them.
 pub fn dump<T: GStore + GStoreMut>(storage: &mut T, with_schema: bool) -> Result<String> {
+    dump_tables(storage, with_schema, |_| true)
+}
+
+pub fn dump_tables<T: GStore + GStoreMut>(
+    storage: &mut T,
+    with_schema: bool,
+    include: impl Fn(&str) -> bool,
+) -> Result<String> {
     // `RedbStorage` reads schemas through a transaction. `begin` reports
     // whether it opened one, so a transaction the caller left open is reused
     // and stays open.
     let opened = storage.begin(true)?;
-    let sql = tables_sql(storage, with_schema);
+    let sql = tables_sql(storage, with_schema, include);
 
     if opened {
         storage.rollback()?;
@@ -50,10 +64,16 @@ pub fn dump<T: GStore + GStoreMut>(storage: &mut T, with_schema: bool) -> Result
     sql
 }
 
-fn tables_sql<T: GStore>(storage: &T, with_schema: bool) -> Result<String> {
+fn tables_sql<T: GStore>(
+    storage: &T,
+    with_schema: bool,
+    include: impl Fn(&str) -> bool,
+) -> Result<String> {
     let mut sql = String::new();
+    let mut schemas = storage.fetch_all_schemas()?;
+    schemas.retain(|schema| include(&schema.table_name));
 
-    for schema in order_by_foreign_keys(storage.fetch_all_schemas()?) {
+    for schema in order_by_foreign_keys(schemas) {
         if with_schema {
             sql.push_str(&create_table_sql(&schema)?);
             sql.push('\n');
@@ -218,7 +238,7 @@ fn restore_statements(sql: &str) -> Result<Vec<Statement>> {
 /// The shape `dump` writes. A restore held to it changes nothing but the
 /// tables it creates, so dropping those tables undoes it completely: storages
 /// without transactions end up exactly where a rollback would leave them.
-fn writes_only_to_created_tables(statements: &[Statement]) -> bool {
+pub(crate) fn writes_only_to_created_tables(statements: &[Statement]) -> bool {
     let mut created = Vec::new();
 
     statements.iter().all(|statement| match statement {

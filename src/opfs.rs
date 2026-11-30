@@ -1,8 +1,15 @@
 use {
-    crate::{dump, payload::convert_to_js_value, utils},
+    crate::{
+        dump,
+        payload::{convert, convert_to_js_value},
+        team::{self, Execution},
+        utils,
+    },
+    gloo_utils::format::JsValueSerdeExt,
     gluesql_core::prelude::Glue as CoreGlue,
     gluesql_opfs_storage::RedbStorage,
     js_sys::Promise,
+    serde_json::json,
     wasm_bindgen::prelude::*,
 };
 
@@ -55,5 +62,47 @@ impl Glue {
             Ok(()) => Promise::resolve(&JsValue::UNDEFINED),
             Err(error) => Promise::reject(&JsValue::from_str(&error.to_string())),
         }
+    }
+
+    #[wasm_bindgen(js_name = teamExecute)]
+    pub fn team_execute(&mut self, sql: &str) -> Promise {
+        settle(team::execute(&mut self.inner, sql).map(|execution| {
+            let value = match execution {
+                Execution::Done(payloads) => json!({ "result": convert(payloads) }),
+                Execution::Pending(write) => json!({
+                    "result": convert(write.payloads),
+                    "write": { "file": write.file, "base": write.base },
+                }),
+            };
+
+            JsValue::from_serde(&value).unwrap()
+        }))
+    }
+
+    #[wasm_bindgen(js_name = teamCommit)]
+    pub fn team_commit(&mut self, version: &str) -> Promise {
+        settle(team::commit_write(&mut self.inner, version).map(|()| JsValue::UNDEFINED))
+    }
+
+    #[wasm_bindgen(js_name = teamAbort)]
+    pub fn team_abort(&mut self) -> Promise {
+        settle(team::abort_write(&mut self.inner).map(|()| JsValue::UNDEFINED))
+    }
+
+    #[wasm_bindgen(js_name = teamLoad)]
+    pub fn team_load(&mut self, file: &str, version: &str) -> Promise {
+        settle(team::load(&mut self.inner, file, version).map(|()| JsValue::UNDEFINED))
+    }
+
+    #[wasm_bindgen(js_name = teamBase)]
+    pub fn team_base(&mut self) -> Promise {
+        settle(team::base(&mut self.inner).map(|base| base.map_or(JsValue::NULL, JsValue::from)))
+    }
+}
+
+fn settle(result: dump::Result<JsValue>) -> Promise {
+    match result {
+        Ok(value) => Promise::resolve(&value),
+        Err(error) => Promise::reject(&JsValue::from_str(&error.to_string())),
     }
 }
