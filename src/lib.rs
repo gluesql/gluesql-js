@@ -1,7 +1,10 @@
-mod dump;
+pub mod dump;
+pub mod team;
+
+#[cfg(any(target_arch = "wasm32", feature = "nodejs"))]
 mod payload;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "nodejs"))]
 mod node;
 
 #[cfg(target_arch = "wasm32")]
@@ -13,7 +16,7 @@ mod wasm;
 #[cfg(all(target_arch = "wasm32", feature = "opfs"))]
 mod opfs;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "nodejs"))]
 pub use node::Glue;
 
 #[cfg(all(target_arch = "wasm32", not(feature = "opfs")))]
