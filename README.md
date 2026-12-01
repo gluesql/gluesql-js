@@ -300,13 +300,26 @@ why:
 | `offline` | The browser is offline. | Try again when it is back online. |
 | `upload-failed` | The upload failed, and the remote file may or may not have the write. | `refresh()`, look at the data, then decide. |
 
+**Where it fits.** A write waits for an upload of the whole database, and of
+two people writing at the same moment, one gets a `conflict`. That is the
+price of having no sync server and no merge rules, and it decides what this is
+good for:
+
+| Fits | Does not fit |
+| --- | --- |
+| Admin and back-office tools of a small team | Editing the same thing at once, like a shared document or a whiteboard |
+| Settings, catalogs, schedules: read often, changed now and then | Chat, logs, counters: many small writes per second |
+| A few megabytes of data, 2 to 10 people | Large databases, or many people writing |
+
+Put the statements that belong together into one `query()` call: they are one
+transaction and one upload. Nothing collects writes in the background, because
+a write that has returned is in the remote file.
+
 Notes:
 
 - One `query()` call is one write: its statements are applied together or not
   at all. `BEGIN`, `COMMIT` and `ROLLBACK` are rejected, and so are `CREATE
   FUNCTION` and `DROP FUNCTION`, because the remote file carries tables only.
-- Every write uploads the whole database, so this is for small databases and
-  a handful of people writing now and then, not for a busy shared log.
 - Tables the database already had are uploaded with its first write. If a
   remote file exists by then, loading it would delete those tables, so
   `refresh()` and writes fail until you `dump()` them and start from an empty
