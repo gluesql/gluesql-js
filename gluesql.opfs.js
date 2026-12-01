@@ -1,11 +1,4 @@
-export function connect({ namespace, workerUrl } = {}) {
-  const url = new URL(workerUrl ?? './gluesql.opfs.worker.js', import.meta.url);
-
-  if (namespace !== undefined) {
-    url.searchParams.set('namespace', namespace);
-  }
-
-  const worker = new Worker(url, { type: 'module' });
+export function attach(worker) {
   const pending = new Map();
   let nextId = 0;
   let terminalError = null;
@@ -69,6 +62,16 @@ export function connect({ namespace, workerUrl } = {}) {
       fail(new Error('worker terminated'));
     },
   };
+}
+
+export function connect({ namespace, workerUrl } = {}) {
+  const url = new URL(workerUrl ?? './gluesql.opfs.worker.js', import.meta.url);
+
+  if (namespace !== undefined) {
+    url.searchParams.set('namespace', namespace);
+  }
+
+  return attach(new Worker(url, { type: 'module' }));
 }
 
 export function gluesql({ namespace, workerUrl } = {}) {

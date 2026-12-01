@@ -254,6 +254,106 @@ Remaining caveats, so you are not surprised in production:
   namespace, so mixed app versions on one origin share them; keep the
   message protocol stable.
 
+### One database for a small team: `gluesql/opfs/team` (experimental)
+
+A few people each keep the database in their own browser and share it through
+one file on object storage they already have. There is no server to run: the
+file is the meeting point, and it is still there after everyone has closed
+their browser.
+
+```javascript
+import { gluesql } from 'gluesql/opfs/team';
+import { s3 } from 'gluesql/opfs/team/s3';
+
+const db = gluesql({
+  namespace: 'app',
+  remote: s3({
+    url: 'https://s3.us-east-1.amazonaws.com/my-bucket/app.sql.gz',
+    region: 'us-east-1',
+    accessKeyId,
+    secretAccessKey,
+  }),
+});
+
+await db.refresh(); // load what the others wrote
+await db.query("INSERT INTO Task VALUES (1, 'write the docs')");
+```
+
+- **Reads are local.** They run against the OPFS database and keep working
+  offline.
+- **A write is done when the remote file has it.** `query()` runs the write
+  locally, uploads the whole database as gzipped `dump()` text, and commits
+  once the store has accepted the upload. The upload is conditional on the
+  version the local copy was built from, so two people cannot overwrite each
+  other.
+- **`refresh()` brings in the others' writes.** It replaces all tables with
+  the remote file in one transaction and resolves to `true` when it loaded
+  something. Call it when your app starts and whenever it should catch up;
+  nothing polls in the background.
+
+A write that fails leaves the local database as it was, and `error.code` says
+why:
+
+| `error.code` | What happened | What to do |
+| --- | --- | --- |
+| `conflict` | Someone else wrote first. Their data is now loaded. | Decide whether the write still makes sense, then run it again. |
+| `offline` | The browser is offline. | Try again when it is back online. |
+| `upload-failed` | The upload failed, and the remote file may or may not have the write. | `refresh()`, look at the data, then decide. |
+
+**Where it fits.** A write waits for an upload of the whole database, and of
+two people writing at the same moment, one gets a `conflict`. That is the
+price of having no sync server and no merge rules, and it decides what this is
+good for:
+
+| Fits | Does not fit |
+| --- | --- |
+| Admin and back-office tools of a small team | Editing the same thing at once, like a shared document or a whiteboard |
+| Settings, catalogs, schedules: read often, changed now and then | Chat, logs, counters: many small writes per second |
+| A few megabytes of data, 2 to 10 people | Large databases, or many people writing |
+
+Put the statements that belong together into one `query()` call: they are one
+transaction and one upload. Nothing collects writes in the background, because
+a write that has returned is in the remote file.
+
+Notes:
+
+- One `query()` call is one write: its statements are applied together or not
+  at all. `BEGIN`, `COMMIT` and `ROLLBACK` are rejected, and so are `CREATE
+  FUNCTION` and `DROP FUNCTION`, because the remote file carries tables only.
+- Tables the database already had are uploaded with its first write. If a
+  remote file exists by then, loading it would delete those tables, so
+  `refresh()` and writes fail until you `dump()` them and start from an empty
+  namespace.
+- Several tabs of one browser share the database as in `gluesql/opfs/shared`:
+  the leader tab holds it and does the uploads, and the `leader lost` rule
+  above applies.
+- There is no `restore()`; run the dump text through `query()` so that it is
+  uploaded like any other write.
+
+**Setting up the bucket.** The store has to enforce conditional writes
+(`If-Match` and `If-None-Match` on `PUT`);
+[Amazon S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+and
+[Cloudflare R2](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)
+document that they do. The bucket's CORS rules must allow `GET` and `PUT` from
+your origin and list `ETag` under `ExposeHeaders`, or the browser cannot read
+the file's version. The credentials are in the page, so everyone who can open
+the app has them: create a key that can only `GetObject` and `PutObject` that
+one object, and use temporary credentials (`sessionToken`) where you can.
+
+**Another store.** `remote` is any object with these two functions, so a store
+with the same guarantee can be plugged in:
+
+```javascript
+const remote = {
+  // { file: Uint8Array, version: string }, or null while there is no file
+  async read() {},
+  // the new version, or null when the file is no longer at `version`
+  // (`version` is null when the file must not exist yet)
+  async writeIfUnchanged(file, version) {},
+};
+```
+
 ## Move data between databases: `dump()` and `restore()`
 
 Every entry point — the main browser build, `gluesql/opfs`,
