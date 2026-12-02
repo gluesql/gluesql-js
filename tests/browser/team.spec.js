@@ -1,74 +1,117 @@
-import { test, expect } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
+import { test as base, expect } from '@playwright/test';
+import { sign } from '../../gluesql.opfs.team.s3.js';
 
-// The remote file is kept in localStorage, as base64: every client on the page
-// shares it, and it is still there after a reload.
-const setup = async (page) => {
+let bucketCreated;
+
+const createBucket = async ({ bucket, ...credentials }) => {
+  const response = await fetch(bucket, {
+    method: 'PUT',
+    headers: await sign({ method: 'PUT', url: bucket, ...credentials }),
+  });
+
+  // 409 is a bucket that is already there.
+  if (!response.ok && response.status !== 409) {
+    throw new Error(`creating ${bucket} failed with ${response.status}`);
+  }
+};
+
+// With the `s3` option the remote files are objects under one prefix per test,
+// reached through the S3 adapter. Without it they are kept in localStorage, as
+// base64. Either way every client on the page shares them, and they are still
+// there after a reload.
+const open = async (page, s3) => {
   await page.goto('/tests/browser/fixtures/blank.html');
-  await page.evaluate(async () => {
+  await page.evaluate(async (s3) => {
     const { gluesql } = await import('/gluesql.opfs.team.js');
+    const { s3: adapter } = await import('/gluesql.opfs.team.s3.js');
 
-    const stored = () => {
-      const saved = JSON.parse(localStorage.getItem('remote'));
+    const inLocalStorage = (name) => {
+      const stored = () => {
+        const saved = JSON.parse(localStorage.getItem(name));
 
-      return (
-        saved && {
-          file: Uint8Array.from(atob(saved.file), (char) => char.charCodeAt(0)),
-          version: saved.version,
-        }
-      );
+        return (
+          saved && {
+            file: Uint8Array.from(atob(saved.file), (char) => char.charCodeAt(0)),
+            version: saved.version,
+          }
+        );
+      };
+
+      return {
+        async read() {
+          return stored();
+        },
+        async writeIfUnchanged(file, version) {
+          if ((stored()?.version ?? null) !== version) {
+            return null;
+          }
+
+          const next = String(Number(version ?? 0) + 1);
+          localStorage.setItem(
+            name,
+            JSON.stringify({ file: btoa(String.fromCharCode(...file)), version: next }),
+          );
+
+          return next;
+        },
+      };
     };
 
-    const store = (file, version) =>
-      localStorage.setItem(
-        'remote',
-        JSON.stringify({ file: btoa(String.fromCharCode(...file)), version }),
-      );
+    const fileAt = (name) =>
+      s3 === null
+        ? inLocalStorage(name)
+        : adapter({ ...s3, url: `${s3.url}/${name}.sql.gz` });
 
-    const remote = {
-      reads: 0,
-      uploads: 0,
-      fail: null,
-      delay: 0,
-      async read() {
-        this.reads += 1;
+    const remoteAt = (name) => {
+      const file = fileAt(name);
 
-        return stored();
-      },
-      async writeIfUnchanged(file, version) {
-        this.uploads += 1;
-        await new Promise((resolve) => setTimeout(resolve, this.delay));
+      return {
+        reads: 0,
+        uploads: 0,
+        fail: null,
+        delay: 0,
+        async read() {
+          this.reads += 1;
 
-        if (this.fail === 'before') {
-          throw new Error('connection lost');
-        }
+          return file.read();
+        },
+        async writeIfUnchanged(bytes, version) {
+          this.uploads += 1;
+          await new Promise((resolve) => setTimeout(resolve, this.delay));
 
-        if ((stored()?.version ?? null) !== version) {
-          return null;
-        }
+          if (this.fail === 'before') {
+            throw new Error('connection lost');
+          }
 
-        const next = String(Number(version ?? 0) + 1);
-        store(file, next);
+          const next = await file.writeIfUnchanged(bytes, version);
 
-        if (this.fail === 'after') {
-          throw new Error('answer lost');
-        }
+          if (next !== null && this.fail === 'after') {
+            throw new Error('answer lost');
+          }
 
-        return next;
-      },
+          return next;
+        },
+      };
     };
+
+    const file = fileAt('remote');
+    const remote = remoteAt('remote');
 
     window.gluesql = gluesql;
     window.remote = remote;
-    window.store = store;
+    window.remoteAt = remoteAt;
+    window.overwrite = async (bytes) =>
+      file.writeIfUnchanged(bytes, (await file.read())?.version ?? null);
     window.remoteFile = async () => {
-      const { file, version } = stored();
+      const { file: bytes, version } = await file.read();
       const text = await new Response(
-        new Blob([file]).stream().pipeThrough(new DecompressionStream('gzip')),
+        new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')),
       ).text();
 
-      return { file, text, version };
+      return { file: bytes, text, version };
     };
-    window.open = (namespace) => gluesql({ namespace, remote });
+    window.open = (namespace, at = remote) => gluesql({ namespace, remote: at });
     window.failure = (promise) =>
       promise.then(
         () => 'resolved',
@@ -78,12 +121,31 @@ const setup = async (page) => {
       db
         .query(`SELECT id FROM ${table} ORDER BY id`)
         .then(([{ rows }]) => rows.map(({ id }) => id));
-  });
+  }, s3);
 };
+
+const test = base.extend({
+  s3: [null, { option: true }],
+  setup: async ({ s3 }, use) => {
+    let prefix = null;
+
+    if (s3 !== null) {
+      await (bucketCreated ??= createBucket(s3));
+
+      const { bucket, ...credentials } = s3;
+      prefix = { ...credentials, url: `${bucket}/${randomUUID()}` };
+    }
+
+    await use((page) => open(page, prefix));
+  },
+});
 
 const TASK = 'CREATE TABLE Task (id INTEGER PRIMARY KEY, done BOOLEAN);';
 
-test.beforeEach(async ({ page }) => {
+const rows = (...ids) =>
+  `INSERT INTO "Task" ("id", "done") VALUES ${ids.map((id) => `(${id}, FALSE)`).join(', ')};`;
+
+test.beforeEach(async ({ page, setup }) => {
   await setup(page);
 });
 
@@ -93,11 +155,10 @@ test('a write is uploaded, and another client has it after a refresh', async ({ 
     const b = window.open('upload-b');
 
     const written = await a.query(`${task} INSERT INTO Task VALUES (1, FALSE);`);
-    const { text, version } = await window.remoteFile();
 
     return {
       written,
-      remote: { text, version },
+      remote: (await window.remoteFile()).text,
       beforeRefresh: await window.failure(b.query('SELECT * FROM Task')),
       refreshed: await b.refresh(),
       rows: (await b.query('SELECT * FROM Task'))[0].rows,
@@ -109,15 +170,14 @@ test('a write is uploaded, and another client has it after a refresh', async ({ 
     { type: 'CREATE TABLE' },
     { type: 'INSERT', affected: 1 },
   ]);
-  expect(result.remote).toEqual({
-    version: '1',
-    text: [
+  expect(result.remote).toBe(
+    [
       '-- gluesql team database, format 1',
       'CREATE TABLE "Task" ("id" INT NOT NULL PRIMARY KEY, "done" BOOLEAN NULL);',
       'INSERT INTO "Task" ("id", "done") VALUES (1, FALSE);',
       '',
     ].join('\n'),
-  });
+  );
   expect(result.beforeRefresh.message).toContain('table not found: Task');
   expect(result.refreshed).toBe(true);
   expect(result.rows).toEqual([{ id: 1, done: false }]);
@@ -133,6 +193,7 @@ test('a write on a copy that is behind is undone and reported as a conflict', as
     await b.refresh();
     await a.query('UPDATE Task SET done = TRUE WHERE id = 2');
 
+    const { version: latest } = await window.remoteFile();
     const clear = 'DELETE FROM Task WHERE done = TRUE';
     const conflict = await window.failure(b.query(clear));
     const afterConflict = await b.query('SELECT * FROM Task ORDER BY id');
@@ -144,7 +205,7 @@ test('a write on a copy that is behind is undone and reported as a conflict', as
     return {
       conflict,
       afterConflict: afterConflict[0].rows,
-      version,
+      uploaded: version !== latest,
       retried,
       left: await window.ids(a),
     };
@@ -156,7 +217,7 @@ test('a write on a copy that is behind is undone and reported as a conflict', as
     { id: 1, done: true },
     { id: 2, done: true },
   ]);
-  expect(result.version).toBe('2');
+  expect(result.uploaded).toBe(false);
   expect(result.retried).toEqual([{ type: 'DELETE', affected: 2 }]);
   expect(result.left).toEqual([]);
 });
@@ -247,6 +308,34 @@ test('reads and writes that change nothing do not reach the remote', async ({ pa
   expect(result).toEqual({ reads: 0, uploads: 0 });
 });
 
+test('a dump has the tables only, and another team database takes it', async ({ page }) => {
+  const result = await page.evaluate(async (task) => {
+    const source = window.open('dump-source');
+    await source.query(`${task} INSERT INTO Task VALUES (1, FALSE);`);
+
+    const dumped = await source.dump();
+    const data = await source.dump({ schema: false });
+
+    const elsewhere = window.remoteAt('elsewhere');
+    await window.open('dump-target', elsewhere).query(dumped);
+
+    const reader = window.open('dump-reader', elsewhere);
+    await reader.refresh();
+
+    return { dumped, data, moved: (await reader.query('SELECT * FROM Task'))[0].rows };
+  }, TASK);
+
+  expect(result.dumped).toBe(
+    [
+      'CREATE TABLE "Task" ("id" INT NOT NULL PRIMARY KEY, "done" BOOLEAN NULL);',
+      rows(1),
+      '',
+    ].join('\n'),
+  );
+  expect(result.data).toBe(`${rows(1)}\n`);
+  expect(result.moved).toEqual([{ id: 1, done: false }]);
+});
+
 test('requests made together run one after another', async ({ page }) => {
   const result = await page.evaluate(async (task) => {
     const db = window.open('in-order');
@@ -275,7 +364,10 @@ test('requests made together run one after another', async ({ page }) => {
   expect(result.third).toBe(2);
 });
 
-test('the data and its remote version are still there after a reload', async ({ page }) => {
+test('the data and its remote version are still there after a reload', async ({
+  page,
+  setup,
+}) => {
   await page.evaluate(async (task) => {
     const db = window.open('reload');
     await db.query(`${task} INSERT INTO Task VALUES (1, FALSE);`);
@@ -291,10 +383,14 @@ test('the data and its remote version are still there after a reload', async ({ 
 
     await db.query('INSERT INTO Task VALUES (2, FALSE)');
 
-    return { ids, refreshed, version: (await window.remoteFile()).version };
+    return { ids, refreshed, remote: (await window.remoteFile()).text };
   });
 
-  expect(result).toEqual({ ids: [1], refreshed: false, version: '2' });
+  expect(result).toEqual({
+    ids: [1],
+    refreshed: false,
+    remote: expect.stringContaining(rows(1, 2)),
+  });
 });
 
 test('tables from before sharing are uploaded, and never replaced by a remote file', async ({
@@ -340,10 +436,10 @@ test('a remote file that is cut off or not gzip is refused', async ({ page }) =>
 
     const { file } = await window.remoteFile();
 
-    window.store(file.slice(0, file.length - 5), '9');
+    await window.overwrite(file.slice(0, file.length - 5));
     const cutOff = await window.failure(b.refresh());
 
-    window.store(new TextEncoder().encode('CREATE TABLE Task (id INTEGER);'), '10');
+    await window.overwrite(new TextEncoder().encode('CREATE TABLE Task (id INTEGER);'));
     const plain = await window.failure(b.refresh());
 
     return { cutOff, plain, ids: await window.ids(b) };
@@ -383,7 +479,7 @@ test('statements a team database cannot take are rejected, and it stays usable',
   expect(result.missingRemote).toBe('team: remote needs read() and writeIfUnchanged()');
 });
 
-test('a follower tab writes through the leader tab', async ({ page, context }) => {
+test('a follower tab writes through the leader tab', async ({ page, context, setup }) => {
   await page.evaluate(async (task) => {
     window.db = window.open('tabs');
     await window.db.query(task);
@@ -407,10 +503,10 @@ test('a follower tab writes through the leader tab', async ({ page, context }) =
   const inA = await page.evaluate(async () => ({
     ids: await window.ids(window.db),
     uploads: window.remote.uploads,
-    version: (await window.remoteFile()).version,
+    remote: (await window.remoteFile()).text,
   }));
 
-  expect(inA).toEqual({ ids: [1], uploads: 2, version: '2' });
+  expect(inA).toEqual({ ids: [1], uploads: 2, remote: expect.stringContaining(rows(1)) });
 
   await page.evaluate(async () => {
     const other = window.open('tabs-other');
@@ -431,6 +527,7 @@ test('a follower tab writes through the leader tab', async ({ page, context }) =
 test('another tab takes over the uploads when the leader tab closes', async ({
   page,
   context,
+  setup,
 }) => {
   await page.evaluate(async (task) => {
     window.db = window.open('takeover');
@@ -459,16 +556,22 @@ test('another tab takes over the uploads when the leader tab closes', async ({
       ids,
       final: await window.ids(window.db),
       uploads: window.remote.uploads,
-      version: (await window.remoteFile()).version,
+      remote: (await window.remoteFile()).text,
     };
   });
 
-  expect(after).toEqual({ ids: [1], final: [1, 2], uploads: 1, version: '2' });
+  expect(after).toEqual({
+    ids: [1],
+    final: [1, 2],
+    uploads: 1,
+    remote: expect.stringContaining(rows(1, 2)),
+  });
 });
 
 test('a write the leader tab dropped while uploading fails as leader lost', async ({
   page,
   context,
+  setup,
 }) => {
   await page.evaluate(async (task) => {
     window.db = window.open('dropped');
@@ -493,8 +596,8 @@ test('a write the leader tab dropped while uploading fails as leader lost', asyn
 
   // The upload was already on its way, so the write is in the remote file.
   await expect
-    .poll(() => pageB.evaluate(async () => (await window.remoteFile()).version))
-    .toBe('2');
+    .poll(() => pageB.evaluate(async () => (await window.remoteFile()).text))
+    .toContain(rows(1));
 
   const caughtUp = await pageB.evaluate(async () => ({
     before: await window.ids(window.db),
@@ -505,7 +608,7 @@ test('a write the leader tab dropped while uploading fails as leader lost', asyn
   expect(caughtUp).toEqual({ before: [], refreshed: true, after: [1] });
 });
 
-test('works in one tab where tabs cannot coordinate', async ({ context }) => {
+test('works in one tab where tabs cannot coordinate', async ({ context, setup }) => {
   const page = await context.newPage();
   await page.addInitScript(() => {
     delete window.BroadcastChannel;
@@ -517,8 +620,8 @@ test('works in one tab where tabs cannot coordinate', async ({ context }) => {
 
     await db.query(`${task} INSERT INTO Task VALUES (1, FALSE);`);
 
-    return { ids: await window.ids(db), version: (await window.remoteFile()).version };
+    return { ids: await window.ids(db), remote: (await window.remoteFile()).text };
   }, TASK);
 
-  expect(result).toEqual({ ids: [1], version: '1' });
+  expect(result).toEqual({ ids: [1], remote: expect.stringContaining(rows(1)) });
 });

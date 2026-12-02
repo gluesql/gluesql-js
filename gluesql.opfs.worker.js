@@ -29,6 +29,8 @@ const run = ({ op, sql, options, file, version }) => {
       return glue.teamLoad(file, version);
     case 'team-base':
       return glue.teamBase();
+    case 'team-dump':
+      return glue.teamDump(options);
     default:
       return glue.query(sql);
   }

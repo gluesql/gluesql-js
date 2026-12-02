@@ -5,7 +5,7 @@ mod support;
 
 use {
     gluesql_core::prelude::Payload,
-    gluesql_js::team::{Execution, abort_write, base, commit_write, execute, load},
+    gluesql_js::team::{Execution, abort_write, base, commit_write, dump, execute, load},
     std::fs,
     support::{Client, HEADER, Remote, TempDir, Written},
 };
@@ -369,6 +369,30 @@ fn tables_from_before_sharing_are_uploaded_and_never_deleted() {
 }
 
 #[test]
+fn a_dump_has_the_shared_tables_only_and_another_team_database_takes_it() {
+    let dir = TempDir::new();
+    let mut remote = Remote::default();
+    let (mut a, _) = two_clients(&dir, &mut remote);
+
+    a.write(&mut remote, "INSERT INTO Task VALUES (1, 'one', FALSE)");
+
+    let create = r#"CREATE TABLE "Task" ("id" INT NOT NULL PRIMARY KEY, "title" TEXT NULL, "done" BOOLEAN NULL);"#;
+    let insert = r#"INSERT INTO "Task" ("id", "title", "done") VALUES (1, 'one', FALSE);"#;
+    let tables = dump(&mut a.glue, true).unwrap();
+
+    assert!(a.everything().contains("__gluesql_team_meta"));
+    assert_eq!(tables, format!("{create}\n{insert}\n"));
+    assert_eq!(dump(&mut a.glue, false).unwrap(), format!("{insert}\n"));
+
+    let mut elsewhere = Remote::default();
+    let mut moved = Client::new(&dir, "moved");
+
+    assert_eq!(moved.write(&mut elsewhere, &tables), Written::Accepted);
+    assert_eq!(moved.file(), a.file());
+    assert_same_as_remote(&elsewhere, &mut [&mut moved]);
+}
+
+#[test]
 fn the_steps_of_a_write_cannot_be_mixed_up() {
     let dir = TempDir::new();
     let mut remote = Remote::default();
@@ -398,6 +422,7 @@ fn the_steps_of_a_write_cannot_be_mixed_up() {
     for error in [
         execute(&mut a.glue, insert).unwrap_err(),
         execute(&mut a.glue, "SELECT * FROM Task").unwrap_err(),
+        dump(&mut a.glue, true).unwrap_err(),
         load(&mut a.glue, &file, &newer).unwrap_err(),
     ] {
         assert_eq!(error.to_string(), waiting);

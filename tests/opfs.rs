@@ -389,6 +389,17 @@ async fn team_write_waits_for_its_upload() {
     JsFuture::from(glue.team_commit("v1")).await.unwrap();
     assert_eq!(team_base(&mut glue).await.as_deref(), Some("v1"));
 
+    let shared = JsFuture::from(glue.team_dump(&JsValue::UNDEFINED))
+        .await
+        .unwrap()
+        .as_string()
+        .unwrap();
+    assert_eq!(
+        shared,
+        format!("{task}\nINSERT INTO \"Task\" (\"id\") VALUES (1);\n")
+    );
+    assert!(dump(&mut glue).await.contains("__gluesql_team_meta"));
+
     let pending = team_execute(&mut glue, "INSERT INTO Task VALUES (2);").await;
     assert_eq!(pending["write"]["base"], json!("v1"));
 

@@ -143,6 +143,11 @@ jobs:
   js_proxy_tests:
     name: Worker proxy and example tests
     runs-on: ubuntu-latest
+    env:
+      # With these set, the team tests also run through the S3 adapter.
+      TEAM_S3_BUCKET: http://127.0.0.1:8333/gluesql-team
+      TEAM_S3_ACCESS_KEY_ID: gluesql
+      TEAM_S3_SECRET_ACCESS_KEY: gluesql-test-only
     steps:
       - uses: actions/checkout@v6
 
@@ -167,6 +172,15 @@ jobs:
 
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
+
+      - name: Start an S3-compatible server
+        run: |
+          docker run --detach --publish 127.0.0.1:8333:8333 \
+            --env AWS_ACCESS_KEY_ID="$TEAM_S3_ACCESS_KEY_ID" \
+            --env AWS_SECRET_ACCESS_KEY="$TEAM_S3_SECRET_ACCESS_KEY" \
+            chrislusf/seaweedfs:4.56 mini -dir=/data
+          curl --silent --show-error --output /dev/null \
+            --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8333/
 
       - name: Run worker proxy and example tests
         run: npm run test:browser
