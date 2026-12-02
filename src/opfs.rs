@@ -94,6 +94,14 @@ impl Glue {
         settle(team::load(&mut self.inner, file, version).map(|()| JsValue::UNDEFINED))
     }
 
+    #[wasm_bindgen(js_name = teamDump)]
+    pub fn team_dump(&mut self, options: &JsValue) -> Promise {
+        settle(
+            team::dump(&mut self.inner, utils::dump_with_schema(options))
+                .map(|sql| JsValue::from_str(&sql)),
+        )
+    }
+
     #[wasm_bindgen(js_name = teamBase)]
     pub fn team_base(&mut self) -> Promise {
         settle(team::base(&mut self.inner).map(|base| base.map_or(JsValue::NULL, JsValue::from)))

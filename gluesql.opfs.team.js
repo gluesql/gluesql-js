@@ -113,7 +113,7 @@ const serve = (remote) => (send) => {
         case 'refresh':
           return refresh();
         default:
-          return send({ op: 'dump', options });
+          return send({ op: 'team-dump', options });
       }
     });
 };

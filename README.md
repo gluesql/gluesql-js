@@ -328,7 +328,8 @@ Notes:
   the leader tab holds it and does the uploads, and the `leader lost` rule
   above applies.
 - There is no `restore()`; run the dump text through `query()` so that it is
-  uploaded like any other write.
+  uploaded like any other write. `dump()` writes your tables only, so its text
+  also goes into another team database this way.
 
 **Setting up the bucket.** The store has to enforce conditional writes
 (`If-Match` and `If-None-Match` on `PUT`);

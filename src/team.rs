@@ -93,15 +93,31 @@ fn write<T: GStore + GStoreMut + Planner>(
     state::create(glue)?;
     state::set(glue, WRITING, "1")?;
 
-    let tables = dump::dump_tables(&mut glue.storage, true, |table_name| {
-        !state::is_internal(table_name)
-    })?;
+    let tables = shared_tables(glue, true)?;
 
     Ok(Execution::Pending(Write {
         payloads,
         file: check::file(&tables),
         base: state::get(glue, BASE)?,
     }))
+}
+
+pub fn dump<T: GStore + GStoreMut + Planner>(
+    glue: &mut Glue<T>,
+    with_schema: bool,
+) -> Result<String> {
+    not_writing(glue)?;
+
+    shared_tables(glue, with_schema)
+}
+
+fn shared_tables<T: GStore + GStoreMut + Planner>(
+    glue: &mut Glue<T>,
+    with_schema: bool,
+) -> Result<String> {
+    dump::dump_tables(&mut glue.storage, with_schema, |table_name| {
+        !state::is_internal(table_name)
+    })
 }
 
 pub fn commit_write<T: GStore + GStoreMut + Planner>(
